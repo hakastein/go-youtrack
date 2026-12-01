@@ -30,7 +30,7 @@ Go SDK для YouTrack: клиент с сервисами по сущностя
   нет
 - Факт о сервере, на котором стоит решение, записывается в ADR вместе с версией YouTrack, на которой измерен.
   Измеряют на дев-инстансе YouTrack этой версии (`YOUTRACK_URL`) по
-  [`docs/measuring-the-server.md`](docs/measuring-the-server.md), тестов против него и кассет нет
+  [`docs/measuring-the-server.md`](docs/measuring-the-server.md)
 - Публичный API меняется по semver: до `v1.0.0` минорная версия может ломать API, патч — нет. Ломающее изменение
   описывается в ADR, в `CHANGELOG.md` и в сообщении коммита. Потребители берут модуль тегом, без `replace`;
   локальный `go.work` не коммитится
