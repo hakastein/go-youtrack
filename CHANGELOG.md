@@ -1,5 +1,14 @@
 # Изменения
 
+## v0.10.1
+
+Исправлено:
+
+- `Issues.Update` и `Issues.WriteFields` с токеном без `jetbrains.jetpass.project-read` (пустой
+  `project.customFields`) пишут поля, которые стоят на задаче, беря их тип, перевод и `canBeEmpty` из
+  `customFields[].projectCustomField` задачи; неразрешённое имя поля даёт `denied` с `project` и `permission`.
+- `Issues.Create` с записью кастом-поля и пустым списком полей проекта даёт `denied` с `project` и `permission`.
+
 ## v0.10.0
 
 Ломающие:
