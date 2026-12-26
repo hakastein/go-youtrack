@@ -123,7 +123,7 @@ func createIssue(ctx context.Context, c *Client, code string, parts issueInput, 
 	if fault != nil {
 		return nil, fault
 	}
-	filed, fault := parts.resolve(project, nil)
+	filed, fault := parts.resolve(project, nil, nil)
 	if fault != nil {
 		return nil, fault
 	}
@@ -165,7 +165,7 @@ func updateIssue[T any](ctx context.Context, c *Client, id string, parts issueIn
 	if fault != nil {
 		return none, fault
 	}
-	changed, fault := parts.resolve(issue.project, issue.fieldTypes)
+	changed, fault := parts.resolve(issue.project, issue.fields, issue.fieldTypes)
 	if fault != nil {
 		return none, fault
 	}
@@ -536,6 +536,7 @@ func (c *Client) readProjectMetadata(ctx context.Context, code string) (projectM
 type issueForUpdate struct {
 	readable   readableID
 	project    projectMetadata
+	fields     []projectField
 	fieldTypes map[string]string
 }
 
@@ -544,8 +545,11 @@ func issueToWriteFields() []requestedField {
 		{name: idReadableKey},
 		{name: customFieldsKey, children: []requestedField{
 			{name: "$type"},
-			{name: nameKey},
-			{name: "projectCustomField", children: []requestedField{{name: idKey}}},
+			{name: "projectCustomField", children: []requestedField{
+				{name: idKey},
+				{name: canBeEmptyKey},
+				fieldInfoFields(),
+			}},
 		}},
 		{name: projectKey, children: writeMetadataFields()},
 	}
@@ -570,39 +574,40 @@ func (c *Client) readIssueToWrite(ctx context.Context, id string) (issueForUpdat
 	if fault != nil {
 		return issueForUpdate{}, fault
 	}
-	fieldTypes, fault := readIssueFieldTypes(a)
+	fields, fieldTypes, fault := readIssueFields(a)
 	if fault != nil {
 		return issueForUpdate{}, fault
 	}
-	return issueForUpdate{readable: readable, project: project, fieldTypes: fieldTypes}, nil
+	return issueForUpdate{readable: readable, project: project, fields: fields, fieldTypes: fieldTypes}, nil
 }
 
-func readIssueFieldTypes(a decodedResponse) (map[string]string, *Error) {
+func readIssueFields(a decodedResponse) ([]projectField, map[string]string, *Error) {
 	items, isList := a.objects[0][customFieldsKey].([]any)
 	if !isList {
-		return nil, a.invalid("the custom fields of the issue are not a JSON array")
+		return nil, nil, a.invalid("the custom fields of the issue are not a JSON array")
 	}
+	fields := make([]projectField, 0, len(items))
 	typeByProjectFieldID := make(map[string]string, len(items))
 	for _, item := range items {
 		object, isObject := item.(map[string]any)
 		if !isObject {
-			return nil, a.invalid("a custom field of the issue is not a JSON object")
+			return nil, nil, a.invalid("a custom field of the issue is not a JSON object")
 		}
-		name, isNamed := object[nameKey].(string)
 		kind, isText := object["$type"].(string)
-		if !isNamed || !isText {
-			return nil, a.invalid(brokenIssueField)
-		}
-		projectFieldID, isText := memberOf(object["projectCustomField"], idKey).(string)
 		if !isText {
-			return nil, a.invalid(brokenBinding(name))
+			return nil, nil, a.invalid(brokenIssueField)
 		}
-		typeByProjectFieldID[projectFieldID] = kind
+		field, reason := readProjectField(object["projectCustomField"])
+		if reason != "" {
+			return nil, nil, a.invalid(reason)
+		}
+		fields = append(fields, projectField{ProjectField: field})
+		typeByProjectFieldID[field.ID] = kind
 	}
-	return typeByProjectFieldID, nil
+	return fields, typeByProjectFieldID, nil
 }
 
-const brokenIssueField = "the name or the class of a custom field of the issue is not text"
+const brokenIssueField = "the class of a custom field of the issue is not text"
 
 const brokenProject = "the id or the short name of the project is not text"
 
@@ -684,18 +689,27 @@ func readCondition(value any) (fieldCondition, bool) {
 	return fieldCondition{kind: kind, controls: controls, values: values, showForNullValue: shown}, true
 }
 
-func (w issueInput) resolve(project projectMetadata, issueFieldTypes map[string]string) (issueWrite, *Error) {
-	fields, fault := project.resolveFields(w.named, w.cleared, issueFieldTypes)
+func (w issueInput) resolve(project projectMetadata, onIssue []projectField, issueFieldTypes map[string]string) (issueWrite, *Error) {
+	fields, fault := project.resolveFields(w.named, w.cleared, onIssue, issueFieldTypes)
 	if fault != nil {
 		return issueWrite{}, fault
 	}
 	return issueWrite{text: w, fields: fields, project: project}, nil
 }
 
-func (p projectMetadata) resolveFields(named []namedValue, cleared []string, issueFieldTypes map[string]string) ([]resolvedField, *Error) {
-	given := make([][]string, len(p.fields))
-	emptied := make([]bool, len(p.fields))
-	names := resolvingNames(catalogueOf(p.fields))
+func (p projectMetadata) resolveFields(named []namedValue, cleared []string, onIssue []projectField,
+	issueFieldTypes map[string]string,
+) ([]resolvedField, *Error) {
+	if len(named) == 0 && len(cleared) == 0 {
+		return nil, nil
+	}
+	available := p.fields
+	if len(available) == 0 {
+		available = onIssue
+	}
+	given := make([][]string, len(available))
+	emptied := make([]bool, len(available))
+	names := resolvingNames(catalogueOf(available))
 	for _, addressed := range named {
 		if at, found := names.place(addressed.name, addressed.name); found {
 			given[at] = append(given[at], addressed.value)
@@ -706,21 +720,26 @@ func (p projectMetadata) resolveFields(named []namedValue, cleared []string, iss
 			emptied[at] = true
 		}
 	}
-	project := Pair{Key: projectKey, Value: NewString(p.code)}
-	if fault := names.fault(p.response.sent(), project, "the project"); fault != nil {
-		return nil, fault
+	if !names.resolved() {
+		if len(p.fields) == 0 {
+			return nil, noFields(p.response, p.code)
+		}
+		project := Pair{Key: projectKey, Value: NewString(p.code)}
+		return nil, names.fault(p.response.sent(), project, "the project")
 	}
-	return p.encodeValues(given, emptied, issueFieldTypes)
+	return p.encodeValues(available, given, emptied, issueFieldTypes)
 }
 
-func (p projectMetadata) encodeValues(given [][]string, emptied []bool, issueFieldTypes map[string]string) ([]resolvedField, *Error) {
-	fields := make([]resolvedField, 0, len(p.fields))
+func (p projectMetadata) encodeValues(available []projectField, given [][]string, emptied []bool,
+	issueFieldTypes map[string]string,
+) ([]resolvedField, *Error) {
+	fields := make([]resolvedField, 0, len(available))
 	var invalid []*Node
 	for at, values := range given {
 		if len(values) == 0 && !emptied[at] {
 			continue
 		}
-		field := p.fields[at]
+		field := available[at]
 		kind := field.Type
 		k, known := kind.kind()
 		if !known {

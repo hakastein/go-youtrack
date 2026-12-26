@@ -1,6 +1,7 @@
 package youtrack_test
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
@@ -511,11 +512,12 @@ func TestUpdateIssueEmptiesAFieldTheWayItsTypeHoldsNothing(t *testing.T) {
 
 func TestUpdateIssueWritesAFieldUnderTheClassTheIssueHoldsItIn(t *testing.T) {
 	t.Parallel()
+	held := metaField{id: "1-1", name: "Held", valueType: "state"}
 	project := issueProject(
-		metaField{id: "1-1", name: "Held", valueType: "state"},
+		held,
 		metaField{id: "1-2", name: "Unheld", valueType: "enum"},
 	)
-	classes := issueClasses(issueClass{name: "Held", class: "StateMachineIssueCustomField", binding: "1-1"})
+	classes := issueClasses(issueClass{metaField: held, class: "StateMachineIssueCustomField"})
 	answer := issueWritten(t, map[string]any{"customFields": issueHeldFields(
 		issueHeld{name: "Held", valueType: "state", value: issueElement("First")},
 		issueHeld{name: "Unheld", valueType: "enum", value: issueElement("Second")},
@@ -529,4 +531,125 @@ func TestUpdateIssueWritesAFieldUnderTheClassTheIssueHoldsItIn(t *testing.T) {
 	assert.JSONEq(t, `{"customFields":[`+
 		`{"$type":"StateMachineIssueCustomField","name":"Held","value":{"name":"First"}},`+
 		`{"$type":"SingleEnumIssueCustomField","name":"Unheld","value":{"name":"Second"}}]}`, server.Last(t).Body)
+}
+
+func TestUpdateIssueWritesFieldsHeldOnTheIssueWithoutProjectMetadata(t *testing.T) {
+	t.Parallel()
+	classes := issueClasses(
+		issueClass{metaField: metaField{id: "1-1", name: "State", valueType: "state", required: true}, class: "StateMachineIssueCustomField"},
+		issueClass{metaField: metaField{id: "1-2", name: "Priority", translation: `"Приоритет"`, valueType: "enum"}, class: "SingleEnumIssueCustomField"},
+		issueClass{metaField: metaField{id: "1-3", name: "Optional", valueType: "user"}, class: "SingleUserIssueCustomField"},
+	)
+	answer := issueWritten(t, map[string]any{"customFields": issueHeldFields(
+		issueHeld{name: "State", valueType: "state", value: issueElement("Done")},
+		issueHeld{name: "Priority", valueType: "enum", value: issueElement("High")},
+		issueHeld{name: "Optional", valueType: "user"},
+	)})
+	server := issueWriting(t, issueProject(), classes, fake.JSON(http.StatusOK, answer))
+
+	_, err := issueUpdate(t, server, youtrack.IssueUpdate{Fields: []youtrack.FieldWrite{
+		issueFill("State", "Done"),
+		issueFill("приоритет", "High"),
+		issueClear("Optional"),
+	}}, "idReadable")
+
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"customFields":[`+
+		`{"$type":"StateMachineIssueCustomField","name":"State","value":{"name":"Done"}},`+
+		`{"$type":"SingleEnumIssueCustomField","name":"Priority","value":{"name":"High"}},`+
+		`{"$type":"SingleUserIssueCustomField","name":"Optional","value":null}]}`, server.Last(t).Body)
+}
+
+func TestUpdateIssueRefusesToEmptyARequiredFieldWithoutProjectMetadata(t *testing.T) {
+	t.Parallel()
+	classes := issueClasses(issueClass{
+		metaField: metaField{id: "1-1", name: "State", valueType: "state", required: true},
+		class:     "StateIssueCustomField",
+	})
+	server := issueWriting(t, issueProject(), classes, fake.Unexpected(t))
+
+	_, err := issueUpdate(t, server, youtrack.IssueUpdate{Fields: []youtrack.FieldWrite{issueClear("State")}}, "idReadable")
+
+	want := youtrack.Error{Code: youtrack.CodeMissingRequired, Details: []youtrack.Pair{
+		issueReadRequest(server), issueProjectDetail(), {Key: "missing", Value: texts("State")},
+	}}
+	assert.Equal(t, want, errorOf(t, err))
+	assert.Equal(t, []string{issuePath}, server.Paths())
+}
+
+func TestIssueWriteRefusesAFieldUnavailableWithoutProjectMetadata(t *testing.T) {
+	t.Parallel()
+	held := issueClasses(
+		issueClass{metaField: metaField{id: "1-1", name: "First", translation: `"Shared"`, valueType: "enum"}, class: "SingleEnumIssueCustomField"},
+		issueClass{metaField: metaField{id: "1-2", name: "Second", translation: `"Shared"`, valueType: "enum"}, class: "SingleEnumIssueCustomField"},
+	)
+	tests := []struct {
+		name    string
+		classes string
+		write   issueWrite
+		request func(server *fake.Server) youtrack.Pair
+		read    string
+	}{
+		{
+			name:    "a new issue filling a field",
+			classes: "[]",
+			write:   issueCreating(issueFilling(issueFill("State", "Done"))),
+			request: issueMetadataRequest,
+			read:    projectPath,
+		},
+		{
+			name:    "an update on an issue with no fields",
+			classes: "[]",
+			write:   issueUpdating(youtrack.IssueUpdate{Fields: []youtrack.FieldWrite{issueFill("State", "Done")}}),
+			request: issueReadRequest,
+			read:    issuePath,
+		},
+		{
+			name:    "an update filling a field not held on the issue",
+			classes: held,
+			write:   issueUpdating(youtrack.IssueUpdate{Fields: []youtrack.FieldWrite{issueFill("Hidden", "First")}}),
+			request: issueReadRequest,
+			read:    issuePath,
+		},
+		{
+			name:    "an update emptying a field not held on the issue",
+			classes: held,
+			write:   issueUpdating(youtrack.IssueUpdate{Fields: []youtrack.FieldWrite{issueClear("Hidden")}}),
+			request: issueReadRequest,
+			read:    issuePath,
+		},
+		{
+			name:    "an update naming a translation shared by two fields of the issue",
+			classes: held,
+			write:   issueUpdating(youtrack.IssueUpdate{Fields: []youtrack.FieldWrite{issueFill("Shared", "First")}}),
+			request: issueReadRequest,
+			read:    issuePath,
+		},
+		{
+			name:    "a typed field write on a field not held on the issue",
+			classes: held,
+			write: func(ctx context.Context, issues *youtrack.IssuesService) (*youtrack.Node, error) {
+				_, err := issues.WriteFields(ctx, "DEV-1", []youtrack.FieldWrite{issueFill("Hidden", "First")})
+				return nil, err
+			},
+			request: issueReadRequest,
+			read:    issuePath,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := issueWriting(t, issueProject(), tc.classes, fake.Unexpected(t))
+
+			_, err := tc.write(t.Context(), client(t, server).Issues)
+
+			want := youtrack.Error{Code: youtrack.CodeDenied, Details: []youtrack.Pair{
+				tc.request(server),
+				issueProjectDetail(),
+				{Key: "permission", Value: youtrack.NewString("jetbrains.jetpass.project-read")},
+			}}
+			assert.Equal(t, want, errorOf(t, err))
+			assert.Equal(t, []string{tc.read}, server.Paths())
+		})
+	}
 }

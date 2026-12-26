@@ -24,7 +24,8 @@ const (
 	issueMetadataFields = "id,shortName,customFields(id,canBeEmpty,defaultValues(name)," +
 		"condition($type,showForNullValue,field(id),values(name))," +
 		"field(name,localizedName,fieldType(valueType,isMultiValue)))"
-	issueToWriteFields = "idReadable,customFields($type,name,projectCustomField(id)),project(" + issueMetadataFields + ")"
+	issueToWriteFields = "idReadable,customFields($type,projectCustomField(id,canBeEmpty," + fieldNaming +
+		")),project(" + issueMetadataFields + ")"
 )
 
 type issueField struct {
@@ -75,16 +76,20 @@ func issueWritten(t *testing.T, members map[string]any) string {
 }
 
 type issueClass struct {
-	name    string
-	class   string
-	binding string
+	metaField
+	class string
+}
+
+func (f issueClass) binding() string {
+	return `{"$type":"ProjectCustomField","id":` + strconv.Quote(f.id) +
+		`,"canBeEmpty":` + strconv.FormatBool(!f.required) +
+		`,"field":` + f.naming() + `}`
 }
 
 func issueClasses(held ...issueClass) string {
 	fields := make([]string, 0, len(held))
 	for _, f := range held {
-		fields = append(fields, `{"$type":`+strconv.Quote(f.class)+`,"name":`+strconv.Quote(f.name)+
-			`,"projectCustomField":{"$type":"ProjectCustomField","id":`+strconv.Quote(f.binding)+`}}`)
+		fields = append(fields, `{"$type":`+strconv.Quote(f.class)+`,"projectCustomField":`+f.binding()+`}`)
 	}
 	return "[" + strings.Join(fields, ",") + "]"
 }
@@ -561,21 +566,27 @@ func TestUpdateIssueRefusesAnIssueOfAnotherShape(t *testing.T) {
 		{name: "no custom fields", read: `{"$type":"Issue","idReadable":"DEV-1","customFields":null,"project":` + project + `}`},
 		{
 			name: "the class of a field that is not text",
-			read: issueToWrite(project, `[{"$type":7,"name":"Field","projectCustomField":{"$type":"ProjectCustomField","id":"1-1"}}]`),
-		},
-		{
-			name: "the name of a field that is not text",
-			read: issueToWrite(project, `[{"$type":"SingleEnumIssueCustomField","name":7,`+
-				`"projectCustomField":{"$type":"ProjectCustomField","id":"1-1"}}]`),
+			read: issueToWrite(project, `[{"$type":7,"projectCustomField":`+issueClass{metaField: enumField("1-1", "Field")}.binding()+`}]`),
 		},
 		{
 			name: "the binding of a field named by no text",
-			read: issueToWrite(project, `[{"$type":"SingleEnumIssueCustomField","name":"Field",`+
-				`"projectCustomField":{"$type":"ProjectCustomField","id":7}}]`),
+			read: issueToWrite(project, `[{"$type":"SingleEnumIssueCustomField",`+
+				`"projectCustomField":{"$type":"ProjectCustomField","id":7,"canBeEmpty":true,"field":`+enumField("1-1", "Field").naming()+`}}]`),
+		},
+		{
+			name: "whether a field of the issue may stand empty",
+			read: issueToWrite(project, `[{"$type":"SingleEnumIssueCustomField",`+
+				`"projectCustomField":{"$type":"ProjectCustomField","id":"1-1","canBeEmpty":null,"field":`+enumField("1-1", "Field").naming()+`}}]`),
+		},
+		{
+			name: "the name of a field of the issue that is not text",
+			read: issueToWrite(project, `[{"$type":"SingleEnumIssueCustomField",`+
+				`"projectCustomField":{"$type":"ProjectCustomField","id":"1-1","canBeEmpty":true,`+
+				`"field":{"$type":"CustomField","name":7,"localizedName":null,"fieldType":{"$type":"FieldType","valueType":"enum","isMultiValue":false}}}}]`),
 		},
 		{
 			name: "a field with no binding",
-			read: issueToWrite(project, `[{"$type":"SingleEnumIssueCustomField","name":"Field","projectCustomField":null}]`),
+			read: issueToWrite(project, `[{"$type":"SingleEnumIssueCustomField","projectCustomField":null}]`),
 		},
 	}
 	for _, tc := range tests {
